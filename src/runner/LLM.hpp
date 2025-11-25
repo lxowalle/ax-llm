@@ -1020,4 +1020,8 @@ public:
 
         return final_out;
     }
+
+    bool Reset(std::string system_prompt, std::vector<int> &tokens) {
+        return tokenizer->Reset(system_prompt, tokens);
+    }
 };

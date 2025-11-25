@@ -66,7 +66,7 @@ std::vector<std::string> glob(const std::string &pattern)
 static const char *kModelName = "AXERA-TECH/Qwen3-VL-2B-Instruct-GPTQ-Int4"; // 保持和聊天里返回的 model 一致
 
 httplib::Server svr;
-const int PORT = 8000;
+const int PORT = 12346;
 const std::string UPLOAD_DIR = "uploads/";
 
 static std::queue<std::string> g_msg_queue;
@@ -362,6 +362,12 @@ public:
     {
         addTask([this, prompt, image_paths, b_video]()
                 { RunSync(prompt, image_paths, b_video, llm_running_callback); });
+    }
+
+    bool set_system_prompt(std::string prompt)
+    {
+        std::vector<int> token;
+        return gllm.Reset(prompt, token);
     }
 
     std::string RunSync(std::string prompt, std::vector<std::string> image_paths, bool b_video, LLMRuningCallback cb)
@@ -688,7 +694,7 @@ bool content_provider_stream(size_t /*offset*/, httplib::DataSink &sink)
     return true;
 }
 
-bool handle_body(const nlohmann::json &body, std::string &prompt, std::vector<std::string> &image_paths, bool &b_video, bool &stream)
+bool handle_body(const nlohmann::json &body, std::string &prompt, std::vector<std::string> &image_paths, bool &b_video, bool &stream, std::string &system_prompt)
 {
     if (body.contains("stream") && body["stream"].is_boolean())
     {
@@ -699,41 +705,103 @@ bool handle_body(const nlohmann::json &body, std::string &prompt, std::vector<st
 
     nlohmann::json messages = body["messages"];
 
-    if (messages.contains("role") &&
-        messages["role"] == "user" &&
-        messages.contains("content"))
-    {
-        if (messages["content"].is_array())
-        {
-            for (auto &item : messages["content"])
+    if (messages.is_array()) {
+        for (auto &message : messages) {
+            if (message.contains("role") &&
+                message["role"] == "user" &&
+                message.contains("content"))
             {
-                if (item.contains("type") && item["type"] == "text")
+                if (message["content"].is_array())
                 {
-                    prompt = item["text"];
-                }
-                else if (item.contains("type") && item["type"] == "image_url")
-                {
-                    if (item["image_url"].is_array())
+                    for (auto &item : message["content"])
                     {
-                        if (item.contains("is_video") && item["is_video"].is_boolean())
+                        if (item.contains("type") && item["type"] == "text")
                         {
-                            b_video = item["is_video"];
+                            prompt = item["text"];
                         }
-                        for (auto &img : item["image_url"])
+                        else if (item.contains("type") && item["type"] == "image_url")
                         {
-                            image_paths.push_back(img);
+                            if (item["image_url"].is_array())
+                            {
+                                if (item.contains("is_video") && item["is_video"].is_boolean())
+                                {
+                                    b_video = item["is_video"];
+                                }
+                                for (auto &img : item["image_url"])
+                                {
+                                    image_paths.push_back(img);
+                                }
+                            }
+                            else
+                            {
+                                image_paths.push_back(item["image_url"]);
+                            }
                         }
                     }
-                    else
+                }
+                else if (message["content"].is_string())
+                {
+                    prompt = message["content"];
+                }
+                else
+                {
+                    ALOGE("content type not support");
+                    return false;
+                }
+            }
+            else if (message.contains("role") &&
+                message["role"] == "system" &&
+                message.contains("content")) {
+                system_prompt = message["content"];
+            }
+            else
+            {
+                ALOGE("content type not support");
+                return false;
+            }
+        }
+    } else{
+        if (messages.contains("role") &&
+            messages["role"] == "user" &&
+            messages.contains("content"))
+        {
+            if (messages["content"].is_array())
+            {
+                for (auto &item : messages["content"])
+                {
+                    if (item.contains("type") && item["type"] == "text")
                     {
-                        image_paths.push_back(item["image_url"]);
+                        prompt = item["text"];
+                    }
+                    else if (item.contains("type") && item["type"] == "image_url")
+                    {
+                        if (item["image_url"].is_array())
+                        {
+                            if (item.contains("is_video") && item["is_video"].is_boolean())
+                            {
+                                b_video = item["is_video"];
+                            }
+                            for (auto &img : item["image_url"])
+                            {
+                                image_paths.push_back(img);
+                            }
+                        }
+                        else
+                        {
+                            image_paths.push_back(item["image_url"]);
+                        }
                     }
                 }
             }
-        }
-        else if (messages["content"].is_string())
-        {
-            prompt = messages["content"];
+            else if (messages["content"].is_string())
+            {
+                prompt = messages["content"];
+            }
+            else
+            {
+                ALOGE("content type not support");
+                return false;
+            }
         }
         else
         {
@@ -741,11 +809,7 @@ bool handle_body(const nlohmann::json &body, std::string &prompt, std::vector<st
             return false;
         }
     }
-    else
-    {
-        ALOGE("content type not support");
-        return false;
-    }
+
     return true;
 }
 
@@ -780,14 +844,20 @@ void handle_generate(const httplib::Request &req, httplib::Response &res)
     std::vector<std::string> image_paths;
     bool b_video = false;
     bool stream = false;
-    if (!handle_body(body, prompt, image_paths, b_video, stream))
+    std::string system_prompt;
+    if (!handle_body(body, prompt, image_paths, b_video, stream, system_prompt))
     {
         res.status = 400;
         res.set_content("{\"error\": \"Invalid request format\"}", "application/json");
         return;
     }
 
-    ALOGI("prompt:%s  image_paths:%ld  b_video:%d  stream:%d", prompt.c_str(), image_paths.size(), b_video, stream);
+    ALOGI("prompt:%s  image_paths:%ld  b_video:%d  stream:%d system_prompt:%s", prompt.c_str(), image_paths.size(), b_video, stream, system_prompt.c_str());
+
+    if (!image_paths.empty())
+    {
+        worker.set_system_prompt(system_prompt);
+    }
 
     if (stream)
     {

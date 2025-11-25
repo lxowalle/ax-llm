@@ -17,6 +17,7 @@ class Tokenizer_Http : public BaseTokenizer
 
     int bos_id, eos_id;
     int img_start_token, img_context_token, video_context_token;
+    std::string uid;
 
 private:
     /* data */
@@ -24,7 +25,7 @@ public:
     bool Init(std::string model_path = "http://localhost:8080", bool b_bos = true, bool b_eos = false) override
     {
         base_url = model_path;
-        if (!test_connect_http(base_url, 10))
+        if (!test_connect_http(base_url, 60))
         {
             ALOGE("connect %s failed", base_url.c_str());
             return false;
@@ -37,11 +38,15 @@ public:
         try
         {
             cli = std::make_shared<httplib::Client>(base_url);
-            cli->set_connection_timeout(1);
-            cli->set_read_timeout(1);
-            cli->set_write_timeout(1);
+            cli->set_connection_timeout(10);
+            cli->set_read_timeout(10);
+            cli->set_write_timeout(10);
+            cli->set_keep_alive(true);
+            getUid();
+            printf("uid: %s\r\n", uid.c_str());
+
             {
-                auto ret = cli->Get("/bos_id");
+                auto ret = cli->Get("/bos_id?uid=" + this->uid);
                 auto rep = ret.value();
                 if (rep.status != 200)
                 {
@@ -53,7 +58,7 @@ public:
             }
 
             {
-                auto ret = cli->Get("/eos_id");
+                auto ret = cli->Get("/eos_id?uid=" + this->uid);
                 auto rep = ret.value();
                 if (rep.status != 200)
                 {
@@ -66,7 +71,7 @@ public:
             printf("bos_id: %d, eos_id: %d\n", bos_id, eos_id);
 
             {
-                auto ret = cli->Get("/img_start_token");
+                auto ret = cli->Get("/img_start_token?uid=" + this->uid);
                 auto rep = ret.value();
                 if (rep.status != 200)
                 {
@@ -79,7 +84,7 @@ public:
             printf("img_start_token: %d\n", img_start_token);
 
             {
-                auto ret = cli->Get("/img_context_token");
+                auto ret = cli->Get("/img_context_token?uid=" + this->uid);
                 auto rep = ret.value();
                 if (rep.status != 200)
                 {
@@ -92,7 +97,7 @@ public:
             printf("img_context_token: %d\n", img_context_token);
 
             {
-                auto ret = cli->Get("/video_context_token");
+                auto ret = cli->Get("/video_context_token?uid=" + this->uid);
                 auto rep = ret.value();
                 if (rep.status != 200)
                 {
@@ -115,6 +120,30 @@ public:
         return true;
     }
 
+    bool getUid()
+    {
+        auto ret = cli->Get("/get_uid?tokenizer_type=qwen3-vl");
+        auto rep = ret.value();
+        if (rep.status != 200)
+        {
+            ALOGE("get get_uid failed, status: %d", rep.status);
+            return false;
+        }
+
+        try
+        {
+            nlohmann::json j = nlohmann::json::parse(rep.body);
+            uid = j["uid"];
+        }
+        catch (const std::exception &e)
+        {
+            ALOGE("json parse failed: %s", e.what());
+            ALOGE("%s", rep.body.c_str());
+            return false;
+        }
+        return true;
+    }
+
     bool Encode(std::string input, std::vector<int> &output, ImageInfo img_info) override
     {
         nlohmann::json j;
@@ -124,10 +153,23 @@ public:
         j["video_prompt"] = img_info.video_prompt;
         j["num_img"] = img_info.num_img;
         j["img_token_num"] = img_info.img_token_num;
+        j["uid"] = this->uid;
         auto ret = cli->Post("/encode", j.dump(), "application/json");
         auto rep = ret.value();
         if (rep.status != 200)
         {
+            // 400 and Invalid uid in body
+            if(rep.status == 400 && rep.body.find("Invalid uid") != std::string::npos)
+            {
+                ALOGW("encode failed, Invalid uid, try to get new uid");
+                if(!getUid())
+                {
+                    ALOGE("get new uid failed");
+                    return false;
+                }
+                // retry encode with new uid
+                return Encode(input, output, img_info);
+            }
             ALOGE("encode failed, status: %d", rep.status);
             return false;
         }
@@ -173,10 +215,23 @@ public:
         {
             nlohmann::json j;
             j["token_ids"] = input;
+            j["uid"] = this->uid;
             auto ret = cli->Post("/decode", j.dump(), "application/json");
             auto rep = ret.value();
             if (rep.status != 200)
             {
+                // 400 and Invalid uid in body
+                if(rep.status == 400 && rep.body.find("Invalid uid") != std::string::npos)
+                {
+                    ALOGW("decode failed, Invalid uid, try to get new uid");
+                    if(!getUid())
+                    {
+                        ALOGE("get new uid failed");
+                        return "";
+                    }
+                    // retry decode with new uid
+                    continue;
+                }
                 ALOGE("decode failed, status: %d, try again", rep.status);
                 ALOGE("%s", rep.body.c_str());
                 usleep(1000 * 1000);
@@ -197,6 +252,40 @@ public:
             }
         }
         return out_str;
+    }
+
+    bool Reset(std::string system_prompt, std::vector<int> &tokens) override
+    {
+        nlohmann::json j;
+        j["uid"] = uid;
+        if (!system_prompt.empty() and system_prompt != "")
+        {
+            j["system_prompt"] = system_prompt;
+        }
+
+        auto ret = cli->Post("/reset", j.dump(), "application/json");
+        auto rep = ret.value();
+        if (rep.status != 200)
+        {
+            // 400 and Invalid uid in body
+            if(rep.status == 400 && rep.body.find("Invalid uid") != std::string::npos)
+            {
+                ALOGW("reset failed, Invalid uid, try to get new uid");
+                if(!getUid())
+                {
+                    ALOGE("get new uid failed");
+                    return false;
+                }
+                // retry reset with new uid
+                return Reset(system_prompt, tokens);
+            }
+            ALOGE("reset failed, status: %d", rep.status);
+            return false;
+        }
+        nlohmann::json j_rep = nlohmann::json::parse(rep.body);
+        std::vector<int> _token_ids = j_rep["token_ids"];
+        tokens = _token_ids;
+        return true;
     }
 
     int GetBosID() override

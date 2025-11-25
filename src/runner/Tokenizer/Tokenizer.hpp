@@ -28,6 +28,7 @@ public:
     virtual bool Encode(std::string input, std::vector<int> &output, ImageInfo img_info) = 0;
     virtual std::vector<int> Encode(std::string input, ImageInfo img_info) = 0;
     virtual std::string Decode(const std::vector<int> input) = 0;
+    virtual bool Reset(std::string system_prompt, std::vector<int> &tokens) = 0;
     virtual int GetBosID() = 0;
     virtual int GetEosID() = 0;
     virtual int GetImgStartID() = 0;
